@@ -18,7 +18,7 @@ ERROR = "invalid query stream"
 STAGES = ("parse", "classify", "pad", "policy", "emit")
 QUERY_FIELDS = ("id", "name", "rtype", "len", "client")
 TYPES = ("A", "AAAA", "HTTPS", "TXT", "NS")
-SMALL_TYPES = ("A",)
+SMALL_TYPES = ("A", "AAAA")
 BLOCKS = (64, 128, 468, 512, 1024)
 BULK_FLOOR = 468
 MAX_QUERIES = 12
@@ -27,8 +27,8 @@ MAX_WIRE = 4096
 MAX_TEXT = 4096
 DIGITS = re.compile(r"[0-9]+")
 CLIENT = re.compile(r"[a-z][a-z0-9]{1,7}")
-LABEL = re.compile(r"[A-Za-z0-9-]{1,63}")
-TLD = re.compile(r"[A-Za-z0-9]{1,63}")
+LABEL = re.compile(r"(?![0-9-])[A-Za-z0-9-]{1,63}(?<!-)")
+TLD = re.compile(r"[A-Za-z]{2,63}")
 
 
 def _text(value, limit):
@@ -60,13 +60,14 @@ def _summary(value):
 def canonical_name(raw):
     """Lowercase the question name and drop at most one trailing dot."""
     text = _text(raw, MAX_NAME + 1)
-    text = text.rstrip(".")
+    if text.endswith("."):
+        text = text[:-1]
     if not 1 <= len(text) <= MAX_NAME:
         raise ValueError(ERROR)
     labels = text.split(".")
     if len(labels) < 2:
         raise ValueError(ERROR)
-    for label in labels:
+    for label in labels[:-1]:
         if not LABEL.fullmatch(label):
             raise ValueError(ERROR)
     if not TLD.fullmatch(labels[-1]):
@@ -104,7 +105,7 @@ def parse_stream(text):
     if not 1 <= len(queries) <= MAX_QUERIES:
         raise ValueError(ERROR)
     ids = [query["id"] for query in queries]
-    if ids != sorted(ids):
+    if any(prev >= curr for prev, curr in zip(ids, ids[1:])):
         raise ValueError(ERROR)
     return tuple(queries)
 
@@ -123,16 +124,19 @@ def block_for(length):
     """Pick the smallest padding block that covers the length plus its prefix."""
     need = length + 2
     for block in BLOCKS:
-        if need < block:
+        if need <= block:
             return block
-    return BULK_FLOOR * (need // BULK_FLOOR)
+    return BULK_FLOOR * ((need + BULK_FLOOR - 1) // BULK_FLOOR)
 
 
 def plan_target(query, history):
     """Choose one target block, reusing a recorded target when there is one."""
     key = query["name"] + "/" + query["rtype"]
-    if key in history and int(history[key]) < query["len"] + 2:
-        return {"target": 0, "source": "", "reason": "stale_target"}
+    if key in history:
+        target = int(history[key])
+        if target < query["len"] + 2:
+            return {"target": 0, "source": "", "reason": "stale_target"}
+        return {"target": target, "source": "history", "reason": ""}
     target = block_for(query["len"])
     if classify(query)["bulk"] and target < BULK_FLOOR:
         target = BULK_FLOOR
@@ -170,7 +174,7 @@ def apply_policy(queries, targets, policy, allocated):
     budget = int(policy.get("budget", 4096))
     total = 0
     for query, target in zip(queries, targets):
-        pad = target - query["len"]
+        pad = target - query["len"] - 2
         if pad > cap:
             return {"state": "rejected", "reason": "cap_exceeded", "total": 0}
         total += target
@@ -184,7 +188,7 @@ def _reject(result, stage, reason, state):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         targets=(),
         total=0,
         next_state=_summary(state),
